@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <title>GPU Hủy Diệt V2 - Volumetric Path Tracing</title>
+    <style>
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background-color: #000; }
+        canvas { display: block; width: 100vw; height: 100vh; }
+        #ui { position: absolute; top: 10px; left: 10px; color: #ff00ff; font-family: monospace; background: rgba(0,0,0,0.8); padding: 15px; border: 1px solid #ff00ff; pointer-events: none; text-shadow: 0 0 5px #ff00ff; }
+    </style>
+</head>
+<body>
+    <div id="ui">
+        <h2>☢️ CẤP ĐỘ NGUY HIỂM: TỐI ĐA ☢️</h2>
+        <p>Đang chạy: Volumetric Raymarching + 9x SSAA + Soft Shadow + AO</p>
+        <p>Hàng chục nghìn phép tính số thực cho MỖI PIXEL.</p>
+    </div>
+    <canvas id="glcanvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('glcanvas');
+        const gl = canvas.getContext('webgl2');
+
+        if (!gl) { alert('Cần WebGL2 để chạy!'); throw new Error(); }
+
+        function resize() {
+            canvas.width = window.innerWidth * window.devicePixelRatio;
+            canvas.height = window.innerHeight * window.devicePixelRatio;
+            gl.viewport(0, 0, canvas.width, canvas.height);
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        const vsSource = `#version 300 es
+        in vec4 aVertexPosition;
+        void main() { gl_Position = aVertexPosition; }`;
+
+        // ĐÂY LÀ ĐỊA NGỤC CỦA GPU
+        const fsSource = `#version 300 es
+        precision highp float;
+        out vec4 fragColor;
+        uniform vec2 u_resolution;
+        uniform float u_time;
+
+        // TĂNG CÁC CHỈ SỐ NÀY ĐỂ GIẾT GPU
+        #define AA 3               // Khử răng cưa: AA=3 nghĩa là 3x3 = 9 tia cho 1 pixel
+        #define MAX_STEPS 600      // Số bước đi tối đa của 1 tia
+        #define VOL_STEPS 100      // Số bước tính toán sương mù thể tích
+        #define MAX_DIST 15.0
+        #define SURF_DIST 0.0005
+        #define ITERATIONS 20      // Độ phức tạp của Fractal
+
+        // Hàm xoay ma trận 3D
+        mat2 rot(float a) {
+            float s = sin(a), c = cos(a);
+            return mat2(c, -s, s, c);
+        }
+
+        // Tạo hình khối siêu phức tạp (Kaleidoscopic IFS + Biến dạng lượng giác)
+        float map(vec3 p) {
+            vec3 z = p;
+            float dr = 1.0;
+            float r = 0.0;
+            
+            // Xoắn liên tục toàn bộ không gian
+            z.xy *= rot(z.z * 0.2 + u_time * 0.1);
+            z.yz *= rot(z.x * 0.2);
+
+            for (int i = 0; i < ITERATIONS; i++) {
+                r = length(z);
+                if (r > 3.0) break;
+                
+                // Nhồi nhét cả đống hàm sin/cos đắt đỏ
+                float theta = acos(z.z / r) * 8.0 + u_time * 0.5;
+                float phi = atan(z.y, z.x) * 8.0;
+                
+                dr = pow(r, 7.0) * 8.0 * dr + 1.0;
+                
+                float zr = pow(r, 8.0);
+                z = zr * vec3(sin(theta)*cos(phi), sin(theta)*sin(phi), cos(theta)) + p;
+                
+                // Gập n không gian
+                z = abs(z) - vec3(0.1, 0.2, 0.1);
+            }
+            return 0.5 * log(r) * r / dr;
+        }
+
+        // Raymarching chính
+        float rayMarch(vec3 ro, vec3 rd) {
+            float dO = 0.0;
+            for (int i = 0; i < MAX_STEPS; i++) {
+                vec3 p = ro + rd * dO;
+                float dS = map(p);
+                dO += dS;
+                if (dO > MAX_DIST || abs(dS) < SURF_DIST) break;
+            }
+            return dO;
+        }
+
+        // Tính pháp tuyến
+        vec3 getNormal(vec3 p) {
+            vec2 e = vec2(0.0005, 0);
+            return normalize(map(p) - vec3(
+                map(p - e.xyy), map(p - e.yxy), map(p - e.yyx)
+            ));
+        }
+
+        // Ambient Occlusion bằng Raymarching (Rất nặng)
+        float calcAO(vec3 pos, vec3 nor) {
+            float occ = 0.0;
+            float sca = 1.0;
+            for(int i=0; i<5; i++) {
+                float h = 0.01 + 0.12 * float(i) / 4.0;
+                float d = map(pos + h * nor);
+                occ += (h - d) * sca;
+                sca *= 0.95;
+            }
+            return clamp(1.0 - 3.0 * occ, 0.0, 1.0);
+        }
+
+        // Tính toán Volumetric Scattering (Tán xạ thể tích)
+        float volumetricDensity(vec3 ro, vec3 rd, float maxD) {
+            float density = 0.0;
+            float stepSize = maxD / float(VOL_STEPS);
+            float t = 0.0;
+            for(int i = 0; i < VOL_STEPS; i++) {
+                vec3 p = ro + rd * t;
+                // Nhiễu thể tích đắt đỏ
+                float d = map(p) + sin(p.x*10.)*cos(p.y*10.)*0.05; 
+                if(d < 0.1) density += (0.1 - d) * 2.0 * stepSize;
+                t += stepSize;
+            }
+            return clamp(density, 0.0, 1.0);
+        }
+
+        void main() {
+            vec3 tot = vec3(0.0);
+            
+            // SUPER SAMPLING LOOP (Lặp qua từng tia mỏng trong 1 pixel)
+            for(int m = 0; m < AA; m++)
+            for(int n = 0; n < AA; n++) {
+                
+                vec2 o = vec2(float(m), float(n)) / float(AA) - 0.5;
+                vec2 p = (gl_FragCoord.xy + o - 0.5 * u_resolution.xy) / u_resolution.y;
+
+                vec3 ro = vec3(0.0, 0.0, -3.5);
+                vec3 rd = normalize(vec3(p.x, p.y, 1.0));
+
+                mat2 rotCam = rot(u_time * 0.1);
+                rd.xz *= rotCam; ro.xz *= rotCam;
+                rd.xy *= rotCam; ro.xy *= rotCam;
+
+                float d = rayMarch(ro, rd);
+                vec3 col = vec3(0.02); // Background
+
+                if (d < MAX_DIST) {
+                    vec3 pos = ro + rd * d;
+                    vec3 nor = getNormal(pos);
+                    
+                    vec3 lightPos = vec3(sin(u_time)*4.0, 4.0, cos(u_time)*4.0);
+                    vec3 l = normalize(lightPos - pos);
+                    
+                    float dif = clamp(dot(nor, l), 0.0, 1.0);
+                    float ao = calcAO(pos, nor);
+                    
+                    // Shadow ray
+                    float shadow = 1.0;
+                    float st = 0.02;
+                    for(int i=0; i<100; i++) { // Bắn thêm 100 tia nữa để đổ bóng
+                        float h = map(pos + l * st);
+                        if(h < 0.0001) { shadow = 0.0; break; }
+                        shadow = min(shadow, 10.0 * h / st);
+                        st += h;
+                        if(st > 5.0) break;
+                    }
+                    
+                    col = vec3(dif * shadow * ao) * vec3(0.9, 0.3, 1.0);
+                    
+                    // Fake Subsurface Scattering
+                    float sss = clamp(1.0 - map(pos - nor * 0.1) * 10.0, 0.0, 1.0);
+                    col += sss * vec3(0.2, 0.8, 0.5) * 0.5;
+                }
+                
+                // Cộng dồn Sương mù thể tích cho tia hiện tại
+                float vol = volumetricDensity(ro, rd, min(d, MAX_DIST));
+                col = mix(col, vec3(1.0, 0.2, 0.5), vol * 0.8);
+
+                tot += col;
+            }
+            
+            // Chia trung bình số tia
+            tot /= float(AA * AA);
+            
+            // Tone mapping & Gamma
+            tot = tot / (1.0 + tot);
+            tot = pow(tot, vec3(0.4545));
+            
+            fragColor = vec4(tot, 1.0);
+        }`;
+
+        function createShader(gl, type, source) {
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            return shader;
+        }
+
+        const shaderProgram = gl.createProgram();
+        gl.attachShader(shaderProgram, createShader(gl, gl.VERTEX_SHADER, vsSource));
+        gl.attachShader(shaderProgram, createShader(gl, gl.FRAGMENT_SHADER, fsSource));
+        gl.linkProgram(shaderProgram);
+        gl.useProgram(shaderProgram);
+
+        const positionBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,1, 1,1, -1,-1, 1,-1]), gl.STATIC_DRAW);
+
+        const posLoc = gl.getAttribLocation(shaderProgram, "aVertexPosition");
+        gl.enableVertexAttribArray(posLoc);
+        gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+        const resLoc = gl.getUniformLocation(shaderProgram, "u_resolution");
+        const timeLoc = gl.getUniformLocation(shaderProgram, "u_time");
+
+        function render(time) {
+            gl.uniform2f(resLoc, canvas.width, canvas.height);
+            gl.uniform1f(timeLoc, time * 0.001);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            requestAnimationFrame(render);
+        }
+        requestAnimationFrame(render);
+    </script>
+</body>
+</html>
+
